@@ -231,23 +231,18 @@ fn readFileMaybe(gpa: Allocator, path: []const u8) !?[]u8 {
     }
     defer _ = c.close(fd);
 
-    var st: c.struct_stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.StatFailed;
-    const size: usize = @intCast(@max(st.st_size, 0));
-
-    var buf = try std.ArrayList(u8).initCapacity(gpa, size);
+    var buf = try std.ArrayList(u8).initCapacity(gpa, 0);
     errdefer buf.deinit(gpa);
-    var off: usize = 0;
-    while (off < size) {
-        const n = c.read(fd, buf.items.ptr + @as(usize, @intCast(off)), size - off);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &chunk, chunk.len);
         if (n < 0) {
             if (cErrno() == @as(c_int, @intCast(c.EINTR))) continue;
             return error.ReadFailed;
         }
         if (n == 0) break;
-        off += @intCast(n);
+        try buf.appendSlice(gpa, chunk[0..@intCast(n)]);
     }
-    buf.items.len = off;
     const result: []u8 = try buf.toOwnedSlice(gpa);
     return result;
 }
@@ -581,7 +576,70 @@ const Editor = struct {
             try buf.appendSlice(gpa, s);
         }
 
-        const body = bodyRows();
+        const sz = winSize();
+        const h = sz.h;
+
+        // Determine footer layout (after body): which lines are present, top-down.
+        // footer lines: [editBanner?, applyBar?, status?, blank?, sponsor?]
+        const edit_banner = self.mode == .edit;
+        const show_sponsor = !isSponsorHidden(gpa, self.path);
+        const apply_bar = self.mode != .edit;
+        const have_status = self.mode != .edit and self.status.len > 0;
+
+        // Build an ordered list of footer row labels; bottom rows = sponsor at h.
+        // We'll compute starting body row so that footer fits: body must not overlap footer.
+        // Layout (top -> bottom):
+        //   edit:  EDITING banner, blank, sponsor            -> 3 lines
+        //   browse: apply bar, [status], blank, sponsor      -> 2 or 3 lines
+        var edit_b: [4096]u8 = undefined;
+        var edit_str: []const u8 = "";
+        if (edit_banner) {
+            const fname: []const u8 = switch (self.edit_col) {
+                0 => "enabled",
+                1 => "alias",
+                else => "command",
+            };
+            edit_str = std.fmt.bufPrintZ(&edit_b, "  \x1b[1mEDITING:\x1b[0m {s} \u{2014} type to insert, \x1b[4m\u{2190}/\u{2192}\x1b[0m move, \x1b[4m\u{232B}\x1b[0m backspace, Enter next field, \x1b[4mTab\x1b[0m switch field, \x1b[4mEsc\x1b[0m exit edit", .{fname}) catch "";
+        }
+
+        var apply_b: [4096]u8 = undefined;
+        var apply_str: []const u8 = "";
+        if (apply_bar) {
+            apply_str = std.fmt.bufPrintZ(&apply_b, "  \x1b[42m\x1b[30m Apply: s \x1b[0m   \x1b[41m\x1b[97m Cancel: c \x1b[0m   \x1b[2m a:add  d:del  e/\u{21B5}:edit  r:reset\x1b[0m", .{}) catch "";
+        }
+
+        var status_b: [1024]u8 = undefined;
+        var status_str: []const u8 = "";
+        if (have_status) {
+            status_str = std.fmt.bufPrintZ(&status_b, "\x1b[33m{s}\x1b[0m", .{self.status}) catch "";
+        }
+
+        // sponsor text (single canonical rendering, colors applied per hover)
+        const visible = "  built with \xe2\x9d\xa4\xef\xb8\x8f by Flaxo \xe2\x80\x94 you can sponsor me here  [n] never show again";
+        const flaxo_idx = std.mem.indexOf(u8, visible, "Flaxo") orelse 0;
+        const here_idx = std.mem.indexOf(u8, visible, "here") orelse 0;
+        const never_idx = std.mem.indexOf(u8, visible, "[n]") orelse 0;
+
+        // Count footer lines (excluding the body region).
+        var footer_lines: usize = 0;
+        if (edit_banner) {
+            footer_lines += 1; // EDITING banner
+            footer_lines += 1; // blank
+        } else {
+            footer_lines += 1; // apply bar
+            if (have_status) footer_lines += 1; // status
+            footer_lines += 1; // blank before sponsor
+        }
+        if (show_sponsor) footer_lines += 1; // sponsor
+
+        // Body area occupies rows 3 .. (h - footer_lines). Ensure at least 1 body row.
+        var body: usize = 0;
+        var avail: isize = @as(isize, @intCast(h)) - 1 - 2; // rows 3..h are 0-indexed body+footer budget
+        avail = avail - @as(isize, @intCast(footer_lines));
+        if (avail < 1) avail = 1;
+        body = @intCast(avail);
+        if (body > self.rows.items.len) body = self.rows.items.len;
+
         var drawn: usize = 0;
         var i: usize = 0;
         while (i < body) : (i += 1) {
@@ -640,26 +698,79 @@ const Editor = struct {
             }
             drawn += 1;
         }
-        // sponsor directly under content — no body padding, count actual rows
-        var cur_row: usize = 2 + drawn; // header 2 + drawn body rows
-        if (self.mode == .edit) {
-            const fname: []const u8 = switch (self.edit_col) {
-                0 => "enabled",
-                1 => "alias",
-                else => "command",
-            };
-            {
-                const s = try std.fmt.allocPrint(gpa,
-                    "\r\n  \x1b[1mEDITING:\x1b[0m {s} \u{2014} type to insert, \x1b[4m\u{2190}/\u{2192}\x1b[0m move, \x1b[4m\u{232B}\x1b[0m backspace, Enter next field, \x1b[4mTab\x1b[0m switch field, \x1b[4mEsc\x1b[0m exit edit\r\n",
-                    .{fname},
-                );
-                defer gpa.free(s);
-                try buf.appendSlice(gpa, s);
+        // pad remaining body rows so footer stays at bottom of body area
+        while (drawn < body) : (drawn += 1) {
+            try buf.appendSlice(gpa, "\x1b[K\r\n");
+        }
+
+        // Place each footer line at its absolute row (1-indexed), anchored to bottom.
+        // footer block rows: h - footer_lines + 1 .. h
+        var cur_row: usize = 0;
+
+        // helper to compose and emit one footer line at its absolute row
+        if (show_sponsor) {
+            // sponsor always lands on the very bottom row `h`.
+            const sponsor_row = h;
+            const pos = try std.fmt.allocPrint(gpa, "\x1b[{d};1H\x1b[K", .{sponsor_row});
+            defer gpa.free(pos);
+            try buf.appendSlice(gpa, pos);
+            const flaxo = if (self.hover_flaxo) "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4m\x1b[96mFlaxo\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4mFlaxo\x1b[0m\x1b]8;;\x1b\\";
+            const here = if (self.hover_here) "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4m\x1b[96mhere\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4mhere\x1b[0m\x1b]8;;\x1b\\";
+            const never = "  [n]";
+            const line = try std.fmt.allocPrint(gpa, "  \x1b[2mbuilt with \x1b[31m\xe2\x9d\xa4\xef\xb8\x8f\x1b[0m\x1b[2m by {s}\x1b[2m \xe2\x80\x94 you can sponsor me {s}\x1b[2m{s} never show again\x1b[0m\x1b[K", .{ flaxo, here, never });
+            defer gpa.free(line);
+            try buf.appendSlice(gpa, line);
+            cur_row = sponsor_row;
+            self.sponsor_row = sponsor_row;
+            self.sponsor_flaxo_start = displayWidth(visible[0..flaxo_idx]) + 1;
+            self.sponsor_flaxo_end = self.sponsor_flaxo_start + "Flaxo".len - 1;
+            self.sponsor_here_start = displayWidth(visible[0..here_idx]) + 1;
+            self.sponsor_here_end = self.sponsor_here_start + "here".len - 1;
+            self.sponsor_never_start = displayWidth(visible[0..never_idx]) + 1;
+            self.sponsor_never_end = self.sponsor_never_start + "[n]".len - 1;
+        } else {
+            self.sponsor_row = null;
+        }
+
+        // blank line above sponsor (or above last footer line)
+        // place blank at row h-1 (if sponsor shown) else nothing
+        const blank_row: isize = @as(isize, @intCast(h)) - @as(isize, @intCast(if (show_sponsor) @as(usize, 1) else @as(usize, 0)));
+        if (show_sponsor) {
+            const pos = try std.fmt.allocPrint(gpa, "\x1b[{d};1H\x1b[K", .{blank_row});
+            defer gpa.free(pos);
+            try buf.appendSlice(gpa, pos);
+            cur_row = @intCast(blank_row);
+        }
+
+        if (edit_banner) {
+            // EDITING banner row = h - 2 (above blank+sponsor)
+            const erow = @as(isize, @intCast(h)) - 2;
+            const pos = try std.fmt.allocPrint(gpa, "\x1b[{d};1H\x1b[K{s}\x1b[K", .{ erow, edit_str });
+            defer gpa.free(pos);
+            try buf.appendSlice(gpa, pos);
+            // blank between EDITING and sponsor already covered by blank_row at h-1
+            cur_row = @intCast(erow);
+        } else {
+            // apply bar row = h - (2 + status?) ; compute
+            var apply_row = @as(isize, @intCast(h)) - 2; // h-2
+            if (have_status) apply_row = @as(isize, @intCast(h)) - 3;
+            const pos = try std.fmt.allocPrint(gpa, "\x1b[{d};1H\x1b[K{s}\x1b[K", .{ apply_row, apply_str });
+            defer gpa.free(pos);
+            try buf.appendSlice(gpa, pos);
+            cur_row = @intCast(apply_row);
+            if (have_status) {
+                const srow = @as(isize, @intCast(h)) - 2;
+                const spos = try std.fmt.allocPrint(gpa, "\x1b[{d};1H\x1b[K{s}\x1b[K", .{ srow, status_str });
+                defer gpa.free(spos);
+                try buf.appendSlice(gpa, spos);
             }
-            cur_row += 2; // blank + EDITING line
-            const row: isize = @intCast(self.edit_row);
-            const scr: isize = @intCast(self.scroll);
-            const rr = row - scr;
+        }
+
+        // edit-mode cursor: place on the editing body row (absolute from top)
+        if (self.mode == .edit) {
+            const erow: isize = @as(isize, @intCast(self.edit_row));
+            const escr: isize = @as(isize, @intCast(self.scroll));
+            const rr = erow - escr;
             if (rr >= 0 and rr < @as(isize, @intCast(body))) {
                 const base: isize = switch (self.edit_col) {
                     0 => 4,
@@ -671,69 +782,6 @@ const Editor = struct {
                 defer gpa.free(cursor);
                 try buf.appendSlice(gpa, cursor);
                 try buf.appendSlice(gpa, "\x1b[?25h");
-            }
-            if (!isSponsorHidden(gpa, self.path)) {
-                try buf.appendSlice(gpa, "\x1b[K\r\n");
-                cur_row += 1;
-                cur_row += 1; // sponsor line
-                {
-                    const flaxo = if (self.hover_flaxo) "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4m\x1b[96mFlaxo\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4mFlaxo\x1b[0m\x1b]8;;\x1b\\";
-                    const here = if (self.hover_here) "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4m\x1b[96mhere\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4mhere\x1b[0m\x1b]8;;\x1b\\";
-                    const never = "  [n]";
-                    const line = try std.fmt.allocPrint(gpa, "  \x1b[2mbuilt with \x1b[31m\xe2\x9d\xa4\xef\xb8\x8f\x1b[0m\x1b[2m by {s}\x1b[2m \xe2\x80\x94 you can sponsor me {s}\x1b[2m{s} never show again\x1b[0m\x1b[K\r\n", .{ flaxo, here, never });
-                    defer gpa.free(line);
-                    try buf.appendSlice(gpa, line);
-                }
-                const visible = "  built with \xe2\x9d\xa4\xef\xb8\x8f by Flaxo \xe2\x80\x94 you can sponsor me here  [n] never show again";
-                const flaxo_idx = std.mem.indexOf(u8, visible, "Flaxo") orelse 0;
-                const here_idx = std.mem.indexOf(u8, visible, "here") orelse 0;
-                const never_idx = std.mem.indexOf(u8, visible, "[n]") orelse 0;
-                self.sponsor_row = cur_row;
-                self.sponsor_flaxo_start = displayWidth(visible[0..flaxo_idx]) + 1;
-                self.sponsor_flaxo_end = self.sponsor_flaxo_start + "Flaxo".len - 1;
-                self.sponsor_here_start = displayWidth(visible[0..here_idx]) + 1;
-                self.sponsor_here_end = self.sponsor_here_start + "here".len - 1;
-                self.sponsor_never_start = displayWidth(visible[0..never_idx]) + 1;
-                self.sponsor_never_end = self.sponsor_never_start + "[n]".len - 1;
-            } else {
-                self.sponsor_row = null;
-            }
-        } else {
-            try buf.appendSlice(gpa,
-                "\r\n  \x1b[42m\x1b[30m Apply: s \x1b[0m   \x1b[41m\x1b[97m Cancel: c \x1b[0m   \x1b[2m a:add  d:del  e/\u{21B5}:edit  r:reset\x1b[0m\x1b[K\r\n",
-            );
-            cur_row += 2;
-            if (self.status.len > 0) {
-                const s = try std.fmt.allocPrint(gpa, "\x1b[33m{s}\x1b[0m\x1b[K\r\n", .{self.status});
-                defer gpa.free(s);
-                try buf.appendSlice(gpa, s);
-                cur_row += 1;
-            }
-            if (!isSponsorHidden(gpa, self.path)) {
-                try buf.appendSlice(gpa, "\x1b[K\r\n");
-                cur_row += 1;
-                {
-                    const flaxo = if (self.hover_flaxo) "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4m\x1b[96mFlaxo\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://x.com/flaxodotdev\x1b\\\x1b[4mFlaxo\x1b[0m\x1b]8;;\x1b\\";
-                    const here = if (self.hover_here) "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4m\x1b[96mhere\x1b[0m\x1b]8;;\x1b\\" else "\x1b]8;;https://rexadb.app/sponsor\x1b\\\x1b[4mhere\x1b[0m\x1b]8;;\x1b\\";
-                    const never = "  [n]";
-                    const line = try std.fmt.allocPrint(gpa, "  \x1b[2mbuilt with \x1b[31m\xe2\x9d\xa4\xef\xb8\x8f\x1b[0m\x1b[2m by {s}\x1b[2m \xe2\x80\x94 you can sponsor me {s}\x1b[2m{s} never show again\x1b[0m\x1b[K\r\n", .{ flaxo, here, never });
-                    defer gpa.free(line);
-                    try buf.appendSlice(gpa, line);
-                }
-                cur_row += 1;
-                const visible = "  built with \xe2\x9d\xa4\xef\xb8\x8f by Flaxo \xe2\x80\x94 you can sponsor me here  [n] never show again";
-                const flaxo_idx = std.mem.indexOf(u8, visible, "Flaxo") orelse 0;
-                const here_idx = std.mem.indexOf(u8, visible, "here") orelse 0;
-                const never_idx = std.mem.indexOf(u8, visible, "[n]") orelse 0;
-                self.sponsor_row = cur_row;
-                self.sponsor_flaxo_start = displayWidth(visible[0..flaxo_idx]) + 1;
-                self.sponsor_flaxo_end = self.sponsor_flaxo_start + "Flaxo".len - 1;
-                self.sponsor_here_start = displayWidth(visible[0..here_idx]) + 1;
-                self.sponsor_here_end = self.sponsor_here_start + "here".len - 1;
-                self.sponsor_never_start = displayWidth(visible[0..never_idx]) + 1;
-                self.sponsor_never_end = self.sponsor_never_start + "[n]".len - 1;
-            } else {
-                self.sponsor_row = null;
             }
         }
     }
@@ -817,6 +865,12 @@ const Editor = struct {
     }
 
     fn handleEditKey(self: *Editor, key: []const u8) void {
+        if (std.mem.eql(u8, key, "n") or std.mem.eql(u8, key, "N")) {
+            setSponsorHidden(self.gpa, self.path, true) catch {};
+            self.status = "Sponsor message hidden — will not show again (use --show-sponsor to restore)";
+            self.mode = .browse;
+            return;
+        }
         if (std.mem.eql(u8, key, "\x1b") or std.mem.eql(u8, key, "esc")) {
             self.mode = .browse;
         } else if (std.mem.eql(u8, key, "\r") or std.mem.eql(u8, key, "\n")) {
