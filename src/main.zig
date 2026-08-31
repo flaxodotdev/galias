@@ -1137,17 +1137,16 @@ const Editor = struct {
         out("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
         self.done = false;
         self.result = null;
-        defer {
-            out("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
-            _ = c.tcsetattr(STDIN, c.TCSANOW, &old);
-            out("\x1b[?25h\x1b[0m");
-        }
         self.loop();
+        // restore cooked terminal + clear TUI before printing results
+        out("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+        _ = c.tcsetattr(STDIN, c.TCSANOW, &old);
+        out("\x1b[?25h\x1b[0m\x1b[2J\x1b[H");
 
         if (self.result) |r| {
             if (r) {
                 self.apply() catch {
-                    errOut("apply failed\n");
+                    errOut("\x1b[31mapply failed\x1b[0m\n");
                     return 1;
                 };
                 return 0;
@@ -1402,9 +1401,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         errFmt("error: cannot load aliases from {s}\n", .{path});
         return 1;
     };
-    defer freeAliases(gpa, &list);
 
     if (emit) |sh| {
+        defer freeAliases(gpa, &list);
         var shname = sh;
         if (std.mem.eql(u8, sh, "posix")) shname = "sh";
         const src = emitShell(gpa, list, shname) catch {
@@ -1417,6 +1416,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
 
     if (do_list) {
+        defer freeAliases(gpa, &list);
         var idxs = try std.ArrayList(usize).initCapacity(gpa, list.items.len);
         defer idxs.deinit(gpa);
         for (0..list.items.len) |n| {
@@ -1434,6 +1434,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
 
     if (do_reset) {
+        defer freeAliases(gpa, &list);
         var nl = try AliasList.initCapacity(gpa, DEFAULTS.len);
         defer freeAliases(gpa, &nl);
         for (DEFAULTS) |d| {
@@ -1453,7 +1454,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         .path = @constCast(path),
         .rows = list,
     };
-    return ed.run();
+    const rc = ed.run();
+    freeAliases(gpa, &ed.rows);
+    return rc;
 }
 
 test "emit sh" {

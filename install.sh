@@ -3,7 +3,7 @@
 set -eu
 
 REPO="flaxodotdev/galias"
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-0.1.2}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 BIN_NAME="galias"
 
