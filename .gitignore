@@ -4,3 +4,4 @@ dist/
 .galias_test/
 *.tmp
 .DS_Store
+galias

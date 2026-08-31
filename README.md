@@ -35,8 +35,7 @@ Or download a prebuilt binary from [Releases](https://github.com/flaxodotdev/gal
 
 ## Build & install
 
-A Zig implementation is included (the reference Python version lives in
-`galias`). Build it with:
+Build with:
 
 ```sh
 zig build --release=fast        # or plain `zig build` == ReleaseFast by default
