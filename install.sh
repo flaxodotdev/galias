@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
-# galias installer — https://github.com/flaxodotdev/gisto
+# galias installer — https://github.com/flaxodotdev/galias
 set -eu
 
-REPO="flaxodotdev/gisto"
+REPO="flaxodotdev/galias"
 VERSION="${VERSION:-0.1.0}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 BIN_NAME="galias"
