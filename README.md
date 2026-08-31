@@ -23,6 +23,16 @@ gca        →  git commit --amend
 - **No per-alias shell config**: the loader regenerates aliases from the JSON
   automatically, so you never hand-maintain an alias line per shell again.
 
+## Quick install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/flaxodotdev/gisto/main/install.sh | bash
+# → installs to ~/.local/bin/galias (add to PATH if needed)
+# VERSION=0.1.0 INSTALL_DIR=/usr/local/bin bash install.sh  # custom
+```
+
+Or download a prebuilt binary from [Releases](https://github.com/flaxodotdev/gisto/releases/tag/0.1.0) (`galias-aarch64-macos`, `galias-x86_64-linux-musl`, etc.).
+
 ## Build & install
 
 A Zig implementation is included (the reference Python version lives in
